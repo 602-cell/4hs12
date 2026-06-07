@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>아제발</title>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.8/wasm/index.min.js" crossorigin="anonymous"></script>
+
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background: #111;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            font-family: sans-serif;
+            color: white;
+        }
+        #container {
+            position: relative;
+            width: 640px;
+            height: 480px;
+            border-radius: 15px;
+            overflow: hidden;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.7);
+            background: #000;
+        }
+        video {
+            display: none;
+        }
+        canvas {
+            width: 640px;
+            height: 480px;
+            transform: scaleX(-1); /* 거울 모드 */
+        }
+        #ui {
+            margin-top: 20px;
+            text-align: center;
+        }
+        button {
+            background: #ff4757;
+            color: white;
+            border: none;
+            padding: 14px 28px;
+            font-size: 18px;
+            font-weight: bold;
+            border-radius: 30px;
+            cursor: pointer;
+            box-shadow: 0 4px 15px rgba(255, 71, 87, 0.4);
+            transition: 0.2s;
+        }
+        button:hover { background: #ff6b81; transform: scale(1.05); }
+        button:disabled { background: #555; cursor: not-allowed; box-shadow: none; }
+        #status {
+            margin-top: 15px;
+            font-size: 18px;
+            font-weight: bold;
+            min-height: 25px;
+            color: #ffda79;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="container">
+        <video id="video" autoplay playsinline muted></video>
+        <canvas id="canvas"></canvas>
+    </div>
+
+    <div id="ui">
+        <button id="startBtn" onclick="startGame()" disabled>로딩 중...</button>
+        <div id="status">카메라 연결을 시도하고 있습니다...</div>
+    </div>
+
+    <script>
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const startBtn = document.getElementById('startBtn');
+        const statusText = document.getElementById('status');
+
+        let faceLandmarker;
+        let gameState = 'IDLE'; 
+        let fixedFeatures = null; 
+        let lastBlinkTime = 0;
+        let lastVideoTime = -1;
+
+        const BLINK_THRESHOLD = 0.23; 
+
+        const FEATURE_INDICES = {
+            leftEye: [33, 160, 158, 133, 153, 144],
+            rightEye: [362, 385, 387, 263, 373, 380],
+            nose: [1, 2, 98, 327, 278],
+            mouth: [78, 308, 13, 14, 87, 317]
+        };
+
+        // 전역 에러 핸들러 추가 (추적용)
+        window.onerror = function(msg, url, line) {
+            statusText.innerText = "실행 오류: " + msg + " (Line: " + line + ")";
+            return false;
+        };
+
+        // 변경된 핵심 로직: 카메라를 1순위로 무조건 먼저 가동
+        async function startCameraAndInit() {
+            try {
+                statusText.innerText = "1단계: 웹캠 권한 요청 중...";
+                
+                // [수정] 무조건 카메라 권한부터 띄웁니다.
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: { width: 640, height: 480, facingMode: "user" } 
+                });
+                video.srcObject = stream;
+                
+                await new Promise((resolve) => {
+                    video.onloadedmetadata = () => {
+                        video.play();
+                        resolve();
+                    };
+                });
+
+                statusText.innerText = "2단계: AI 얼굴 인식 엔진 로드 중 (약 3~5초 소요)...";
+
+                // 카메라가 완전히 켜진 걸 확인한 후 AI 모델을 불러옵니다.
+                const vision = await filesetResolver.FilesetResolver.forVisionTasks(
+                    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.8/wasm"
+                );
+                
+                faceLandmarker = await faceLandmarkersDetection.FaceLandmarker.createFromOptions(vision, {
+                    baseOptions: {
+                        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker_with_blendshapes/float16/1/face_landmarker_with_blendshapes.task",
+                        delegate: "GPU"
+                    },
+                    outputFaceBlendshapes: false,
+                    runningMode: "VIDEO",
+                    numFaces: 1
+                });
+
+                // 전부 로드 완료되면 UI 활성화
+                startBtn.disabled = false;
+                startBtn.innerText = "게임 시작";
+                statusText.innerText = "준비 완료! 버튼을 누르면 블러가 시작됩니다.";
+                
+                // 루프 시작
+                requestAnimationFrame(renderLoop);
+
+            } catch (err) {
+                console.error(err);
+                statusText.innerText = "카메라를 켜지 못했습니다. Live Server 환경인지 확인해 주세요.";
+            }
+        }
+
+        function getEAR(landmarks, indices) {
+            const p = indices.map(i => landmarks[i]);
+            const v1 = Math.hypot((p[1].x - p[5].x) * 640, (p[1].y - p[5].y) * 480);
+            const v2 = Math.hypot((p[2].x - p[4].x) * 640, (p[2].y - p[4].y) * 480);
+            const h = Math.hypot((p[0].x - p[3].x) * 640, (p[0].y - p[3].y) * 480);
+            return (v1 + v2) / (2.0 * h);
+        }
+
+        function getBoundingBox(landmarks, indices, paddingX = 22, paddingY = 18) {
+            const xs = indices.map(i => landmarks[i].x * 640);
+            const ys = indices.map(i => landmarks[i].y * 480);
+            const minX = Math.min(...xs) - paddingX;
+            const maxX = Math.max(...xs) + paddingX;
+            const minY = Math.min(...ys) - paddingY;
+            const maxY = Math.max(...ys) + paddingY;
+            return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+        }
+
+        function startGame() {
+            gameState = 'PLAYING';
+            fixedFeatures = null;
+            statusText.innerText = "👀 눈을 깜빡이면 이목구비가 고정됩니다!";
+            startBtn.innerText = "다시 시작";
+        }
+
+        function renderLoop() {
+            // 기본 카메라 화면을 캔버스에 무조건 계속 뿌려줍니다 (프리징 방지)
+            if (video.readyState === video.HAVE_ENOUGH_DATA) {
+                ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+                if (faceLandmarker) {
+                    const startTimeMs = performance.now();
+                    const results = faceLandmarker.detectForVideo(video, startTimeMs);
+
+                    if (results.facialLandmarks && results.facialLandmarks.length > 0) {
+                        const landmarks = results.facialLandmarks[0];
+
+                        const currentBoxes = {
+                            leftEye: getBoundingBox(landmarks, FEATURE_INDICES.leftEye, 18, 14),
+                            rightEye: getBoundingBox(landmarks, FEATURE_INDICES.rightEye, 18, 14),
+                            nose: getBoundingBox(landmarks, FEATURE_INDICES.nose, 22, 16),
+                            mouth: getBoundingBox(landmarks, FEATURE_INDICES.mouth, 25, 18)
+                        };
+
+                        if (gameState === 'PLAYING') {
+                            const leftEAR = getEAR(landmarks, FEATURE_INDICES.leftEye);
+                            const rightEAR = getEAR(landmarks, FEATURE_INDICES.rightEye);
+
+                            if (leftEAR < BLINK_THRESHOLD && rightEAR < BLINK_THRESHOLD) {
+                                const now = Date.now();
+                                if (now - lastBlinkTime > 1200) { 
+                                    gameState = 'FIXED';
+                                    statusText.innerText = "📸 고정 완료! 원본 위치와 매치해보세요!";
+                                    
+                                    fixedFeatures = {};
+                                    for (let key in currentBoxes) {
+                                        const box = currentBoxes[key];
+                                        const featCanvas = document.createElement('canvas');
+                                        featCanvas.width = box.w;
+                                        featCanvas.height = box.h;
+                                        const featCtx = featCanvas.getContext('2d');
+                                        featCtx.drawImage(video, box.x, box.y, box.w, box.h, 0, 0, box.w, box.h);
+                                        
+                                        fixedFeatures[key] = { box: { ...box }, img: featCanvas };
+                                    }
+                                    lastBlinkTime = now;
+                                }
+                            }
+                        }
+
+                        // 블러 처리
+                        if (gameState === 'PLAYING') {
+                            for (let key in currentBoxes) {
+                                applyBlur(video, currentBoxes[key], true);
+                            }
+                        } else if (gameState === 'FIXED' && fixedFeatures) {
+                            for (let key in fixedFeatures) {
+                                applyBlur(fixedFeatures[key].img, fixedFeatures[key].box, false);
+                            }
+                        }
+                    }
+                }
+            }
+            requestAnimationFrame(renderLoop);
+        }
+
+        function applyBlur(source, box, isRealtime) {
+            ctx.save();
+            ctx.filter = 'blur(14px) brightness(1.12)';
+            if (isRealtime) {
+                ctx.drawImage(source, box.x, box.y, box.w, box.h, box.x, box.y, box.w, box.h);
+            } else {
+                ctx.drawImage(source, box.x, box.y, box.w, box.h);
+            }
+            ctx.restore();
+        }
+
+        // 실행 순서 시작
+        window.onload = startCameraAndInit;
+    </script>
+</body>
+</html>
